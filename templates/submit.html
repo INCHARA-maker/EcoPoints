@@ -18,7 +18,7 @@
 
     <p>
         Tell us about your electronic waste.
-        We'll calculate your estimated reward.
+        The collector will check your items and confirm the actual cash payment.
     </p>
 
     <form method="POST" id="recycleForm">
@@ -28,7 +28,7 @@
         <select name="item" id="item" required>
             <option value="">Choose your e-waste</option>
 
-            {% for item, points in rewards.items() %}
+            {% for item, amount in cash_rewards.items() %}
                 <option value="{{ item }}">{{ item }}</option>
             {% endfor %}
 
@@ -58,12 +58,12 @@
 
         <div class="reward-preview">
 
-            <span>YOUR ESTIMATED REWARD</span>
+            <span>ESTIMATED CASH VALUE</span>
 
-            <strong id="estimate">0 ✳</strong>
+            <strong id="estimate">₹0.00</strong>
 
             <small>
-                Points are credited after collection verification.
+                Final cash amount will be decided after the collector checks your e-waste.
             </small>
 
         </div>
@@ -77,23 +77,24 @@
 </div>
 
 <script>
-    const rewards = {{ rewards | tojson | safe }};
+    const cashRewards = {{ cash_rewards | tojson | safe }};
 
     const item = document.getElementById("item");
     const quantity = document.getElementById("quantity");
     const estimate = document.getElementById("estimate");
 
-    function calculatePoints() {
-        const points = Number(rewards[item.value]) || 0;
+    function calculateCash() {
+        const amount = Number(cashRewards[item.value]) || 0;
         const count = Number(quantity.value) || 0;
 
-        estimate.textContent = (points * count) + " ✳";
+        estimate.textContent =
+            "₹" + (amount * count).toFixed(2);
     }
 
-    item.addEventListener("change", calculatePoints);
-    quantity.addEventListener("input", calculatePoints);
+    item.addEventListener("change", calculateCash);
+    quantity.addEventListener("input", calculateCash);
 
-    calculatePoints();
+    calculateCash();
 </script>
 
 {% endblock %}

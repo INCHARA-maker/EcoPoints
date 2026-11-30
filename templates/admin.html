@@ -6,9 +6,9 @@
 {% block content %}
 
 <section class="section admin-section">
-    <div class="eyebrow">ECOPONTS MANAGEMENT</div>
+    <div class="eyebrow">ECOPOINTS MANAGEMENT</div>
     <h1>Admin <span>Control Center.</span></h1>
-    <p>Manage recycling requests and verify collections.</p>
+    <p>Manage recycling requests and verify cash payments.</p>
 
     <div class="dashboard-stats">
         <div class="dash-card">
@@ -45,7 +45,7 @@
                 <th>Item</th>
                 <th>Quantity</th>
                 <th>Location</th>
-                <th>Points</th>
+                <th>Estimated Cash</th>
                 <th>Status</th>
                 <th>Action</th>
             </tr>
@@ -56,7 +56,7 @@
                 <td>{{ r.item }}</td>
                 <td>{{ r.quantity }}</td>
                 <td>{{ r.location }}</td>
-                <td>{{ r.points }}</td>
+                <td>₹{{ "%.2f"|format(r.estimated_cash or 0) }}</td>
                 <td>{{ r.status }}</td>
                 <td>
                     {% if r.status == 'Pending' %}
@@ -69,11 +69,36 @@
                     action="{{ url_for('update_request', request_id=r.id, action='Rejected') }}">
                         <button class="small-btn reject" type="submit">Reject</button>
                     </form>
+
+                    {% elif r.status == 'Collected' and r.payment_status != 'Paid' %}
+                    <form method="POST"
+                    action="{{ url_for('confirm_payment', request_id=r.id) }}">
+
+                        <input
+                            type="number"
+                            name="cash_amount"
+                            placeholder="Enter ₹ amount"
+                            min="0"
+                            step="0.01"
+                            required
+                        >
+
+                        <button class="small-btn" type="submit">
+                            Confirm Payment
+                        </button>
+                    </form>
+
+                    <small>Payment not recorded</small>
+
+                    {% elif r.payment_status == 'Paid' %}
+                    <span>Paid: ₹{{ "%.2f"|format(r.cash_amount or 0) }}</span>
+
                     {% else %}
-                        Completed
+                    {{ r.status }}
                     {% endif %}
                 </td>
             </tr>
+
             {% else %}
             <tr>
                 <td colspan="7">No collection requests yet.</td>

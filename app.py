@@ -6,14 +6,14 @@ from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
-
-# Secret key from Render environment variables
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-this-key")
 
-# Database
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ecopoints.db")
 
-REWARDS = {
+
+# ---------------- CASH REWARDS ----------------
+
+CASH_RATES = {
     "Mobile Phone": 50,
     "Laptop": 100,
     "Battery": 20,
@@ -23,23 +23,17 @@ REWARDS = {
     "Other": 10
 }
 
-BADGES = [
-    {"name": "Green Beginner", "points": 100, "icon": "🌱"},
-    {"name": "Eco Explorer", "points": 300, "icon": "🌿"},
-    {"name": "Planet Protector", "points": 700, "icon": "🌍"},
-    {"name": "Eco Legend", "points": 1500, "icon": "🏆"}
-]
+ITEMS = list(CASH_RATES.keys())
 
 
-# ---------------- DATABASE CONNECTION ----------------
+# ---------------- DATABASE ----------------
 
 def get_db():
     con = sqlite3.connect(DB)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
     return con
 
-
-# ---------------- DATABASE INITIALIZATION ----------------
 
 def init_db():
     con = get_db()
@@ -49,8 +43,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
             email TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL,
-            points INTEGER DEFAULT 0
+            password TEXT NOT NULL
         )
     """)
 
@@ -61,18 +54,53 @@ def init_db():
             item TEXT NOT NULL,
             quantity INTEGER NOT NULL,
             location TEXT NOT NULL,
-            points INTEGER NOT NULL,
-            status TEXT DEFAULT 'Pending',
+            status TEXT NOT NULL DEFAULT 'Pending',
+            estimated_cash REAL NOT NULL DEFAULT 0,
+            cash_amount REAL NOT NULL DEFAULT 0,
+            payment_status TEXT NOT NULL DEFAULT 'Not Paid',
+            payment_date TEXT,
             FOREIGN KEY(user_id) REFERENCES users(id)
         )
     """)
 
-    admin = con.execute(
+    # Database migration for existing users and requests.
+    columns = {
+        row["name"]
+        for row in con.execute("PRAGMA table_info(requests)").fetchall()
+    }
+
+    if "estimated_cash" not in columns:
+        con.execute("""
+            ALTER TABLE requests
+            ADD COLUMN estimated_cash REAL NOT NULL DEFAULT 0
+        """)
+
+    if "cash_amount" not in columns:
+        con.execute("""
+            ALTER TABLE requests
+            ADD COLUMN cash_amount REAL NOT NULL DEFAULT 0
+        """)
+
+    if "payment_status" not in columns:
+        con.execute("""
+            ALTER TABLE requests
+            ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'Not Paid'
+        """)
+
+    if "payment_date" not in columns:
+        con.execute("""
+            ALTER TABLE requests
+            ADD COLUMN payment_date TEXT
+        """)
+
+    # Do not convert old points into cash.
+
+    admin_user = con.execute(
         "SELECT id FROM users WHERE email=?",
         ("admin@ecopoints.com",)
     ).fetchone()
 
-    if not admin:
+    if not admin_user:
         con.execute("""
             INSERT INTO users(name, email, password)
             VALUES (?, ?, ?)
@@ -86,7 +114,7 @@ def init_db():
     con.close()
 
 
-# ---------------- LOGIN REQUIRED ----------------
+# ---------------- AUTHENTICATION ----------------
 
 def login_required(f):
     @wraps(f)
@@ -94,11 +122,11 @@ def login_required(f):
         if "user_id" not in session:
             flash("Please login to continue.")
             return redirect(url_for("login"))
+
         return f(*args, **kwargs)
+
     return wrapper
 
-
-# ---------------- ADMIN REQUIRED ----------------
 
 def admin_required(f):
     @wraps(f)
@@ -106,7 +134,9 @@ def admin_required(f):
         if session.get("email") != "admin@ecopoints.com":
             flash("Admin access required.")
             return redirect(url_for("login"))
+
         return f(*args, **kwargs)
+
     return wrapper
 
 
@@ -143,12 +173,12 @@ def home():
 def register():
     if request.method == "POST":
 
-        name = request.form["name"].strip()
-        email = request.form["email"].strip().lower()
-        password = request.form["password"]
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
 
-        if not name or len(password) < 8:
-            flash("Enter your name and a password of at least 8 characters.")
+        if not name or not email or len(password) < 8:
+            flash("Enter your name, email and a password of at least 8 characters.")
             return redirect(url_for("register"))
 
         con = get_db()
@@ -164,8 +194,7 @@ def register():
             ))
 
             con.commit()
-
-            flash("Welcome to EcoPoints! Your account is ready.")
+            flash("Registration successful! Please login.")
             return redirect(url_for("login"))
 
         except sqlite3.IntegrityError:
@@ -183,8 +212,8 @@ def register():
 def login():
     if request.method == "POST":
 
-        email = request.form["email"].strip().lower()
-        password = request.form["password"]
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
 
         con = get_db()
 
@@ -223,13 +252,15 @@ def dashboard():
 
     con = get_db()
 
-    user = con.execute(
-        "SELECT * FROM users WHERE id=?",
-        (session["user_id"],)
-    ).fetchone()
+    user = con.execute("""
+        SELECT id, name, email
+        FROM users
+        WHERE id=?
+    """, (session["user_id"],)).fetchone()
 
-    requests = con.execute("""
-        SELECT * FROM requests
+    user_requests = con.execute("""
+        SELECT *
+        FROM requests
         WHERE user_id=?
         ORDER BY id DESC
     """, (session["user_id"],)).fetchall()
@@ -240,55 +271,37 @@ def dashboard():
         WHERE user_id=? AND status='Collected'
     """, (session["user_id"],)).fetchone()[0]
 
+    # Cash received from confirmed payments.
+    total_cash_received = con.execute("""
+        SELECT COALESCE(SUM(cash_amount), 0)
+        FROM requests
+        WHERE user_id=? AND payment_status='Paid'
+    """, (session["user_id"],)).fetchone()[0]
+
+    # Estimated value of pending collection requests.
+    pending_cash = con.execute("""
+        SELECT COALESCE(SUM(estimated_cash), 0)
+        FROM requests
+        WHERE user_id=?
+        AND status='Pending'
+        AND payment_status='Not Paid'
+    """, (session["user_id"],)).fetchone()[0]
+
     con.close()
 
-    points = user["points"]
-
-    earned_badges = [
-        badge for badge in BADGES
-        if points >= badge["points"]
-    ]
-
-    next_badge = next(
-        (badge for badge in BADGES if points < badge["points"]),
-        None
-    )
-
-    if next_badge:
-        previous = 0
-
-        for badge in BADGES:
-            if badge["points"] < next_badge["points"]:
-                previous = badge["points"]
-
-        progress = min(
-            100,
-            int(
-                (points - previous) /
-                (next_badge["points"] - previous) * 100
-            )
-        )
-
-        points_needed = next_badge["points"] - points
-
-    else:
-        progress = 100
-        points_needed = 0
-
+    # Eco challenge.
+    challenge_progress = collected_items
     challenge_goal = 3
-    challenge_progress = min(collected_items, challenge_goal)
 
     return render_template(
         "dashboard.html",
         user=user,
-        requests=requests,
+        requests=user_requests,
         collected_items=collected_items,
-        badges=earned_badges,
-        next_badge=next_badge,
-        progress=progress,
-        points_needed=points_needed,
-        challenge_goal=challenge_goal,
-        challenge_progress=challenge_progress
+        total_cash_received=total_cash_received,
+        pending_cash=pending_cash,
+        challenge_progress=challenge_progress,
+        challenge_goal=challenge_goal
     )
 
 
@@ -303,43 +316,54 @@ def submit():
 
     if request.method == "POST":
 
-        item = request.form["item"]
-        location = request.form["location"].strip()
+        item = request.form.get("item", "").strip()
+        location = request.form.get("location", "").strip()
 
         try:
-            quantity = int(request.form["quantity"])
+            quantity = int(request.form.get("quantity", "0"))
         except (ValueError, TypeError):
             flash("Enter a valid quantity.")
             return redirect(url_for("submit"))
 
-        if item not in REWARDS or not location or not 1 <= quantity <= 100:
+        if item not in ITEMS or not location or not 1 <= quantity <= 100:
             flash("Please enter valid details.")
             return redirect(url_for("submit"))
 
-        points = REWARDS[item] * quantity
+        estimated_cash = CASH_RATES[item] * quantity
 
         con = get_db()
 
         con.execute("""
-            INSERT INTO requests
-            (user_id, item, quantity, location, points, status)
-            VALUES (?, ?, ?, ?, ?, 'Pending')
-        """, (
-            session["user_id"],
-            item,
-            quantity,
-            location,
-            points
-        ))
+    INSERT INTO requests (
+        user_id,
+        item,
+        quantity,
+        location,
+        status,
+        points,
+        estimated_cash,
+        cash_amount,
+        payment_status
+    )
+    VALUES (?, ?, ?, ?, 'Pending', 0, ?, 0, 'Not Paid')
+""", (
+    session["user_id"],
+    item,
+    quantity,
+    location,
+    estimated_cash
+))
 
         con.commit()
         con.close()
 
-        flash("Request submitted! Points will be credited after collection.")
-
+        flash("Your e-waste collection request has been submitted!")
         return redirect(url_for("dashboard"))
 
-    return render_template("submit.html", rewards=REWARDS)
+    return render_template(
+        "submit.html",
+        cash_rewards=CASH_RATES
+    )
 
 
 # ---------------- ADMIN DASHBOARD ----------------
@@ -351,7 +375,7 @@ def admin():
 
     con = get_db()
 
-    requests = con.execute("""
+    all_requests = con.execute("""
         SELECT requests.*, users.name, users.email
         FROM requests
         JOIN users ON requests.user_id=users.id
@@ -364,9 +388,9 @@ def admin():
             WHERE email != 'admin@ecopoints.com'
         """).fetchone()[0],
 
-        "requests": con.execute(
-            "SELECT COUNT(*) FROM requests"
-        ).fetchone()[0],
+        "requests": con.execute("""
+            SELECT COUNT(*) FROM requests
+        """).fetchone()[0],
 
         "pending": con.execute("""
             SELECT COUNT(*) FROM requests
@@ -376,6 +400,12 @@ def admin():
         "collected": con.execute("""
             SELECT COUNT(*) FROM requests
             WHERE status='Collected'
+        """).fetchone()[0],
+
+        "paid": con.execute("""
+            SELECT COALESCE(SUM(cash_amount), 0)
+            FROM requests
+            WHERE payment_status='Paid'
         """).fetchone()[0]
     }
 
@@ -383,12 +413,12 @@ def admin():
 
     return render_template(
         "admin.html",
-        requests=requests,
+        requests=all_requests,
         stats=stats
     )
 
 
-# ---------------- UPDATE REQUEST STATUS ----------------
+# ---------------- UPDATE COLLECTION STATUS ----------------
 
 @app.route("/update/<int:request_id>/<action>", methods=["POST"])
 @login_required
@@ -406,25 +436,74 @@ def update_request(request_id, action):
         (request_id,)
     ).fetchone()
 
-    if row and row["status"] == "Pending":
+    if not row:
+        flash("Request not found.")
 
-        con.execute(
-            "UPDATE requests SET status=? WHERE id=?",
-            (action, request_id)
-        )
+    elif row["status"] != "Pending":
+        flash("This request has already been processed.")
 
-        if action == "Collected":
-            con.execute("""
-                UPDATE users
-                SET points = points + ?
-                WHERE id=?
-            """, (row["points"], row["user_id"]))
+    else:
+        con.execute("""
+            UPDATE requests
+            SET status=?
+            WHERE id=?
+        """, (action, request_id))
 
         con.commit()
+        flash("Collection status updated.")
 
     con.close()
 
-    flash("Collection status updated.")
+    return redirect(url_for("admin"))
+
+
+# ---------------- CONFIRM CASH PAYMENT ----------------
+
+@app.route("/pay/<int:request_id>", methods=["POST"])
+@login_required
+@admin_required
+def confirm_payment(request_id):
+
+    try:
+        amount = float(request.form.get("cash_amount", "0"))
+    except (ValueError, TypeError):
+        flash("Enter a valid cash amount.")
+        return redirect(url_for("admin"))
+
+    if not 0 < amount <= 1000000:
+        flash("Enter a valid payment amount.")
+        return redirect(url_for("admin"))
+
+    con = get_db()
+
+    row = con.execute(
+        "SELECT * FROM requests WHERE id=?",
+        (request_id,)
+    ).fetchone()
+
+    if not row:
+        flash("Request not found.")
+
+    elif row["status"] != "Collected":
+        flash("First mark the e-waste as collected.")
+
+    elif row["payment_status"] == "Paid":
+        flash("This payment has already been confirmed.")
+
+    else:
+        con.execute("""
+            UPDATE requests
+            SET cash_amount=?,
+                payment_status='Paid',
+                payment_date=datetime('now', 'localtime')
+            WHERE id=?
+        """, (amount, request_id))
+
+        con.commit()
+        flash("Cash payment recorded successfully.")
+
+    con.close()
+
     return redirect(url_for("admin"))
 
 
@@ -436,10 +515,20 @@ def leaderboard():
     con = get_db()
 
     users = con.execute("""
-        SELECT name, points
+        SELECT
+            users.name,
+            COALESCE(SUM(
+                CASE
+                    WHEN requests.payment_status='Paid'
+                    THEN requests.cash_amount
+                    ELSE 0
+                END
+            ), 0) AS cash_balance
         FROM users
-        WHERE email != 'admin@ecopoints.com'
-        ORDER BY points DESC
+        LEFT JOIN requests ON users.id=requests.user_id
+        WHERE users.email != 'admin@ecopoints.com'
+        GROUP BY users.id
+        ORDER BY cash_balance DESC
         LIMIT 10
     """).fetchall()
 
@@ -468,17 +557,14 @@ def healthz():
         con.execute("SELECT 1")
         con.close()
         return {"status": "ok"}, 200
+
     except sqlite3.Error:
         return {"status": "database error"}, 500
 
 
-# ---------------- INITIALIZE DATABASE ----------------
+# ---------------- START ----------------
 
-# This runs when Gunicorn imports the application on Render.
 init_db()
-
-
-# ---------------- RUN APPLICATION ----------------
 
 if __name__ == "__main__":
     app.run(debug=True)
