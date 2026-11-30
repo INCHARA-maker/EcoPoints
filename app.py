@@ -333,19 +333,19 @@ def submit():
 
         con = get_db()
 
-        con.execute("""
+        
+con.execute("""
     INSERT INTO requests (
         user_id,
         item,
         quantity,
         location,
         status,
-        points,
         estimated_cash,
         cash_amount,
         payment_status
     )
-    VALUES (?, ?, ?, ?, 'Pending', 0, ?, 0, 'Not Paid')
+    VALUES (?, ?, ?, ?, 'Pending', ?, 0, 'Not Paid')
 """, (
     session["user_id"],
     item,
@@ -353,6 +353,7 @@ def submit():
     location,
     estimated_cash
 ))
+
 
         con.commit()
         con.close()
